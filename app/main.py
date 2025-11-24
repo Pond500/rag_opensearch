@@ -1,197 +1,532 @@
-# app/main.py (อัปเดต 3.0 - เพิ่ม /chat)
-
+# app/main.py
+"""
+RAG API with OpenSearch - Production Version
+Uses opensearchpy directly (not llama-index wrapper) to avoid blocking issues
+"""
+import asyncio
 from fastapi import FastAPI, UploadFile, File, HTTPException
-from contextlib import asynccontextmanager
+from pydantic import BaseModel
+from typing import List, Optional, Dict
+import os
+import uuid
+from datetime import datetime
 
-# --- LlamaIndex Imports ---
-from llama_index.core.query_engine import BaseQueryEngine
-from llama_index.core import Settings
-from llama_index.core.memory import ChatMemoryBuffer
-from llama_index.core.chat_engine import CondenseQuestionChatEngine
-from llama_index.core.llms import ChatMessage
-from app.prompts import THAI_QA_TEMPLATE, THAI_CONDENSE_TEMPLATE
-# --- Python Typing Imports ---
-from typing import Optional, List, Dict 
+from opensearchpy import OpenSearch
+from opensearchpy.helpers import bulk
 
-# --- Our App Module Imports ---
-import app.rag_pipeline as rag_pipeline
+# Use existing extractors
+from app.text_extractor import get_text_from_file
+from app.ocr_service import get_text_from_pdf
 import app.config as config
-from app.schemas import (
-    UploadResponse,
-    QueryRequest,
-    QueryResponse,
-    SourceNode,
-    ChatRequest  # Import Schema ใหม่
-)
 
-# --- Global variable สำหรับ Query Engine ---
-# (ใช้ Optional[...] เพื่อรองรับ Python 3.9)
-query_engine: Optional[BaseQueryEngine] = None
+# Global variables for lazy loading
+_embed_model = None
+_opensearch_client = None
+_llm_client = None
+_reranker_model = None
+INDEX_NAME = config.OPENSEARCH_INDEX
 
-# --- (NEW) Global variable สำหรับ Chat History ---
-# นี่คือ In-Memory Store แบบง่ายๆ ครับ
-# (ใน Production ควรใช้ Redis หรือ Database)
-chat_histories: Dict[str, List[ChatMessage]] = {}
+# Chat history storage (in-memory, session_id -> list of messages)
+chat_sessions: Dict[str, List[Dict]] = {}
 
+def get_embed_model():
+    global _embed_model
+    if _embed_model is None:
+        print("[Embed] Loading embedding model...")
+        from llama_index.embeddings.huggingface import HuggingFaceEmbedding
+        _embed_model = HuggingFaceEmbedding(model_name=config.EMBED_MODEL_NAME)
+        print("[Embed] ✅ Embedding model loaded!")
+    return _embed_model
 
-# --- Lifespan Manager (อัปเดต) ---
-# ฟังก์ชันนี้จะรัน 1 ครั้งตอน FastAPI เริ่มทำงาน
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    # --- 1. โค้ดที่รันตอน Startup ---
-    print("Application is starting up...")
+def get_llm_client():
+    """Get or create LLM client (OpenAI-compatible)"""
+    global _llm_client
+    if _llm_client is None:
+        print("[LLM] Creating client...")
+        from openai import OpenAI
+        _llm_client = OpenAI(
+            api_key=config.LLM_API_KEY,
+            base_url=config.LLM_API_BASE
+        )
+        print("[LLM] Client ready")
+    return _llm_client
+
+def get_reranker_model():
+    """Get or create reranker model (lazy loading)"""
+    global _reranker_model
+    if _reranker_model is None:
+        print("[Reranker] Loading model (this may take 10-30 seconds)...")
+        from sentence_transformers import CrossEncoder
+        _reranker_model = CrossEncoder(config.RERANKER_MODEL_NAME)
+        print("[Reranker] ✅ Model loaded successfully!")
+    return _reranker_model
+
+def get_opensearch():
+    """Get or create OpenSearch client (singleton with lazy loading)"""
+    global _opensearch_client
+    if _opensearch_client is None:
+        print("[OpenSearch] Connecting...")
+        
+        # Parse endpoint properly - opensearchpy expects host without path
+        # http://52.199.127.79/ptm-vectordb/ -> host:52.199.127.79, url_prefix:/ptm-vectordb
+        
+        _opensearch_client = OpenSearch(
+            hosts=[{
+                'host': '52.199.127.79',
+                'port': 80,
+                'url_prefix': '/ptm-vectordb',
+                'use_ssl': False
+            }],
+            timeout=30,
+            max_retries=2,
+            retry_on_timeout=False
+        )
+        
+        # Create index if not exists
+        try:
+            if not _opensearch_client.indices.exists(index=INDEX_NAME):
+                index_body = {
+                    "settings": {
+                        "index": {
+                            "knn": True,
+                            "number_of_shards": 1,
+                            "number_of_replicas": 0
+                        }
+                    },
+                    "mappings": {
+                        "properties": {
+                            "embedding": {
+                                "type": "knn_vector",
+                                "dimension": config.OPENSEARCH_EMBEDDING_DIM,
+                                "method": {
+                                    "name": "hnsw",
+                                    "space_type": "cosinesimil",
+                                    "engine": "lucene"
+                                }
+                            },
+                            "text": {"type": "text"},
+                            "file_name": {"type": "keyword"},
+                            "page": {"type": "integer"}
+                        }
+                    }
+                }
+                _opensearch_client.indices.create(index=INDEX_NAME, body=index_body)
+                print(f"[OpenSearch] Index '{INDEX_NAME}' created")
+            else:
+                print(f"[OpenSearch] Index '{INDEX_NAME}' exists")
+        except Exception as e:
+            print(f"[OpenSearch] Index check/create: {e}")
     
-    # ตั้งค่า LlamaIndex (LLM, Embed Model)
-    rag_pipeline.setup_global_settings() 
-    
-    # สร้างและเก็บ Query Engine ไว้ใน Global variable
-    global query_engine
-    query_engine = rag_pipeline.get_query_engine()
-    
-    print("Application startup complete. Ready to serve requests.")
-    yield
-    
-    # --- 2. โค้ดที่รันตอน Shutdown ---
-    print("Application is shutting down...")
-    query_engine = None
-    chat_histories.clear() # (NEW) เคลียร์ memory เมื่อปิดแอป
+    return _opensearch_client
 
+def hybrid_search_with_rrf(opensearch, query_vec, query_text, top_k=10, rrf_k=60):
+    """
+    Hybrid search using Reciprocal Rank Fusion (RRF) to combine Vector + BM25 results
+    
+    Args:
+        opensearch: OpenSearch client
+        query_vec: Query embedding vector
+        query_text: Query text for BM25
+        top_k: Number of final results to return
+        rrf_k: RRF constant (default 60, standard value)
+    
+    Returns:
+        List of documents with RRF scores
+    """
+    if not config.USE_HYBRID_SEARCH or not query_text.strip():
+        # Pure vector search
+        search_body = {
+            "size": top_k,
+            "query": {
+                "knn": {
+                    "embedding": {
+                        "vector": query_vec,
+                        "k": top_k
+                    }
+                }
+            }
+        }
+        print(f"[Search] Vector-only search")
+        response = opensearch.search(index=INDEX_NAME, body=search_body)
+        hits = response.get("hits", {}).get("hits", [])
+        return [{"_id": hit["_id"], "_source": hit["_source"], "score": hit["_score"]} for hit in hits]
+    
+    # --- 1. Vector Search ---
+    print(f"[Search] Hybrid RRF search (k={rrf_k})")
+    print("  [1/3] Running vector search...")
+    vector_search = {
+        "size": top_k * 2,  # Get more candidates for fusion
+        "query": {
+            "knn": {
+                "embedding": {
+                    "vector": query_vec,
+                    "k": top_k * 2
+                }
+            }
+        }
+    }
+    vector_response = opensearch.search(index=INDEX_NAME, body=vector_search)
+    vector_hits = vector_response.get("hits", {}).get("hits", [])
+    print(f"  -> Vector search found {len(vector_hits)} results")
+    
+    # --- 2. Keyword (BM25) Search ---
+    print("  [2/3] Running keyword search...")
+    keyword_search = {
+        "size": top_k * 2,  # Get more candidates for fusion
+        "query": {
+            "match": {
+                "text": {
+                    "query": query_text
+                }
+            }
+        }
+    }
+    keyword_response = opensearch.search(index=INDEX_NAME, body=keyword_search)
+    keyword_hits = keyword_response.get("hits", {}).get("hits", [])
+    print(f"  -> Keyword search found {len(keyword_hits)} results")
+    
+    # --- 3. Reciprocal Rank Fusion (RRF) ---
+    print("  [3/3] Applying RRF fusion...")
+    rrf_scores = {}
+    
+    # Calculate RRF scores from vector search (based on rank)
+    for rank, hit in enumerate(vector_hits):
+        doc_id = hit["_id"]
+        if doc_id not in rrf_scores:
+            rrf_scores[doc_id] = {"score": 0, "source": hit["_source"]}
+        rrf_scores[doc_id]["score"] += 1 / (rrf_k + rank + 1)
+    
+    # Calculate RRF scores from keyword search (based on rank)
+    for rank, hit in enumerate(keyword_hits):
+        doc_id = hit["_id"]
+        if doc_id not in rrf_scores:
+            rrf_scores[doc_id] = {"score": 0, "source": hit["_source"]}
+        rrf_scores[doc_id]["score"] += 1 / (rrf_k + rank + 1)
+    
+    # Sort by RRF score and get top_k
+    sorted_results = sorted(rrf_scores.items(), key=lambda x: x[1]["score"], reverse=True)[:top_k]
+    
+    # Format results
+    final_results = [
+        {
+            "_id": doc_id,
+            "_source": data["source"],
+            "score": data["score"]
+        }
+        for doc_id, data in sorted_results
+    ]
+    
+    print(f"  -> RRF fused {len(vector_hits)} + {len(keyword_hits)} -> {len(final_results)} results")
+    if final_results:
+        print(f"  -> Top 3 RRF scores: {[round(r['score'], 4) for r in final_results[:3]]}")
+    
+    return final_results
 
-# --- สร้างแอป FastAPI ---
+def rerank_results(reranker, query_text, results, top_k=5):
+    """
+    Rerank search results using cross-encoder
+    
+    Args:
+        reranker: CrossEncoder model
+        query_text: Query text
+        results: List of search results with 'text' field
+        top_k: Number of top results to return after reranking
+    """
+    if not config.USE_RERANKER or not results:
+        return results[:top_k]
+    
+    # Prepare query-document pairs
+    pairs = [[query_text, r["text"]] for r in results]
+    
+    # Get reranking scores
+    scores = reranker.predict(pairs)
+    
+    # Sort by scores (descending)
+    ranked_indices = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)
+    
+    # Return top_k results
+    reranked = [results[i] for i in ranked_indices[:top_k]]
+    
+    print(f"[Rerank] Reranked {len(results)} -> {len(reranked)} results")
+    return reranked
+
+# Models
+class UploadResponse(BaseModel):
+    success: bool
+    filename: str
+    message: str
+
+class QueryRequest(BaseModel):
+    question: str
+
+class QueryResponse(BaseModel):
+    answer: str
+    source_count: int
+
+class ChatRequest(BaseModel):
+    session_id: str
+    message: str
+
+class ChatResponse(BaseModel):
+    session_id: str
+    answer: str
+    source_count: int
+    timestamp: str
+
+# FastAPI app
 app = FastAPI(
-    title="RAG API Pipeline",
-    description="API สำหรับ Indexing, Querying (Stateless), และ Chat (Stateful)",
-    version="1.1.0",
-    lifespan=lifespan
+    title="RAG API with OpenSearch",
+    version="1.0.0",
+    description="RAG API supporting PDF, TXT, DOCX with OpenSearch vector database"
 )
 
-
-# --- Endpoint 1: Health Check (เหมือนเดิม) ---
 @app.get("/health")
-def health_check():
-    """เช็กว่า API ทำงานอยู่หรือไม่"""
-    return {"status": "ok"}
+async def health():
+    """Health check endpoint"""
+    return {
+        "status": "ok",
+        "database": "opensearch",
+        "index": INDEX_NAME,
+        "supported_formats": [".pdf", ".txt", ".docx"]
+    }
 
-
-# --- Endpoint 2: Indexing (เหมือนเดิม) ---
 @app.post("/upload", response_model=UploadResponse)
-async def upload_pdf(file: UploadFile = File(...)):
-    """
-    Endpoint สำหรับอัปโหลดไฟล์ PDF (Requirement 1)
-    """
-    if file.content_type != "application/pdf":
-        raise HTTPException(status_code=400, detail="Invalid file type. Only PDF allowed.")
-
+async def upload(file: UploadFile = File(...)):
+    """Upload file and index to OpenSearch"""
+    ext = os.path.splitext(file.filename)[1].lower()
+    if ext not in ['.pdf', '.txt', '.docx']:
+        raise HTTPException(400, "Invalid file type")
+    
     try:
-        # อ่านไฟล์ PDF เป็น bytes
-        pdf_bytes = await file.read()
+        file_bytes = await file.read()
+        print(f"[Upload] Got {len(file_bytes)} bytes")
         
-        print(f"Received file for indexing: {file.filename}")
-        
-        # (NEW) รับค่า 2 ตัวจาก rag_pipeline
-        success, metadata = rag_pipeline.index_pdf(pdf_bytes, file.filename)
-
-        if success:
-            return UploadResponse(
-                success=True,
-                filename=file.filename,
-                message="File processed and indexed successfully.",
-                extracted_metadata=metadata  # <-- (NEW) ส่ง metadata กลับไป
-            )
+        # Extract text (in thread)
+        if ext == '.pdf':
+            pages = await asyncio.to_thread(get_text_from_pdf, file_bytes)
         else:
-            # ถ้า ocr_service หรือ indexing ล้มเหลว
-            raise HTTPException(status_code=500, detail="Failed to process or index the file.")
-
+            pages = await asyncio.to_thread(get_text_from_file, file_bytes, ext)
+        
+        if not pages:
+            raise HTTPException(500, "No text extracted")
+        
+        print(f"[Upload] Extracted {len(pages)} pages")
+        
+        # Get models (in thread)
+        embed_model = await asyncio.to_thread(get_embed_model)
+        opensearch = await asyncio.to_thread(get_opensearch)
+        
+        # Create documents
+        actions = []
+        for page in pages:
+            text = page.get('text', '').strip()
+            if not text:
+                continue
+            
+            embedding = await asyncio.to_thread(embed_model.get_text_embedding, text)
+            
+            doc = {
+                "_index": INDEX_NAME,
+                "_id": str(uuid.uuid4()),
+                "_source": {
+                    "embedding": embedding,
+                    "text": text,
+                    "file_name": file.filename,
+                    "page": page.get('page_number', 1)
+                }
+            }
+            actions.append(doc)
+        
+        # Bulk index (in thread)
+        def do_bulk():
+            success, failed = bulk(opensearch, actions, raise_on_error=False)
+            opensearch.indices.refresh(index=INDEX_NAME)
+            return success, failed
+        
+        success, failed = await asyncio.to_thread(do_bulk)
+        
+        print(f"[Upload] Indexed {success} documents, {len(failed)} failed")
+        
+        return UploadResponse(
+            success=True,
+            filename=file.filename,
+            message=f"Indexed {success} chunks to OpenSearch"
+        )
+        
     except Exception as e:
-        print(f"[Error] Upload failed: {e}")
-        raise HTTPException(status_code=500, detail=f"An error occurred: {str(e)}")
+        print(f"[Error] {e}")
+        import traceback
+        traceback.print_exc()
+        raise HTTPException(500, str(e))
 
-
-# --- Endpoint 3: Querying (Stateless) (เหมือนเดิม) ---
 @app.post("/query", response_model=QueryResponse)
-async def query_endpoint(request: QueryRequest):
-    """
-    Endpoint สำหรับค้นหา (RAG) แบบ Stateless (ไม่มีความจำ)
-    """
-    global query_engine
-    if query_engine is None:
-        raise HTTPException(status_code=503, detail="Query Engine is not available.")
-
+async def query(req: QueryRequest):
+    """Query from OpenSearch with hybrid search + reranking"""
     try:
-        print(f"Received query: {request.question}")
+        embed_model = await asyncio.to_thread(get_embed_model)
+        opensearch = await asyncio.to_thread(get_opensearch)
         
-        # ใช้ .query (Sync)
-        response = query_engine.query(request.question) 
+        # Get query embedding
+        query_vec = await asyncio.to_thread(embed_model.get_query_embedding, req.question)
         
-        answer = str(response)
-        source_nodes = []
-        for node in response.source_nodes:
-            source_nodes.append(SourceNode(
-                file_name=node.metadata.get("file_name", "Unknown"),
-                page_number=node.metadata.get("page_number", 0),
-                score=node.get_score(),
-                text_content=node.get_text()
-            ))
-
-        return QueryResponse(answer=answer, source_nodes=source_nodes)
-
-    except Exception as e:
-        print(f"[Error] Query failed: {e}")
-        raise HTTPException(status_code=500, detail=f"An error occurred during query: {str(e)}")
-
-
-@app.post("/chat", response_model=QueryResponse)
-async def chat_endpoint(request: ChatRequest):
-    """
-    Endpoint สำหรับ Chat แบบ Stateful (มีหน่วยความจำ)
-    """
-    global query_engine, chat_histories
-    
-    if query_engine is None:
-        raise HTTPException(status_code=503, detail="Query Engine is not available.")
-    
-    try:
-        print(f"Received chat for session: {request.session_id}")
+        # Hybrid search with RRF (get more results for reranking)
+        def do_search():
+            return hybrid_search_with_rrf(opensearch, query_vec, req.question, top_k=10, rrf_k=60)
         
-        # 1. ดึงประวัติแชทเก่า (หรือสร้างใหม่ถ้าไม่มี)
-        session_history = chat_histories.get(request.session_id, [])
+        results_with_scores = await asyncio.to_thread(do_search)
         
-        # 2. สร้าง Memory Buffer สำหรับ Session นี้
-        memory = ChatMemoryBuffer.from_defaults(
-            token_limit=8000,
-            chat_history=session_history
-        )
+        if not results_with_scores:
+            return QueryResponse(answer="No results found", source_count=0)
         
-        # 3. สร้าง Chat Engine (CondenseQuestion)
-        chat_engine = CondenseQuestionChatEngine.from_defaults(
-            query_engine=query_engine,  # ส่ง query_engine แทน retriever
-            memory=memory,
-            llm=Settings.llm,
-            condense_question_prompt=THAI_CONDENSE_TEMPLATE,
-            verbose=True
-        )
-
+        # Extract results (already have _source from RRF function)
+        results = [item["_source"] for item in results_with_scores]
         
-        # 4. ยิงคำถาม
-        response = chat_engine.chat(request.question)
+        # Rerank results if enabled
+        if config.USE_RERANKER:
+            reranker = await asyncio.to_thread(get_reranker_model)
+            results = await asyncio.to_thread(rerank_results, reranker, req.question, results, top_k=3)
+        else:
+            results = results[:3]
         
-        # 5. บันทึกประวัติแชทล่าสุดกลับเข้า Store
-        chat_histories[request.session_id] = memory.get_all()
+        # Simple answer
+        context = "\n\n".join([r["text"] for r in results])
+        answer = f"Found {len(results)} relevant chunks. First chunk: {results[0]['text'][:200]}..."
         
-        # 6. คืนค่า
-        answer = str(response)
-        source_nodes = []
-        
-        for node in response.source_nodes:
-            source_nodes.append(SourceNode(
-                file_name=node.metadata.get("file_name", "Unknown"),
-                page_number=node.metadata.get("page_number", 0),
-                score=node.get_score(),
-                text_content=node.get_text()
-            ))
-        
-        return QueryResponse(answer=answer, source_nodes=source_nodes)
+        print(f"[Query] ✅ Returning {len(results)} results")
+        return QueryResponse(answer=answer, source_count=len(results))
         
     except Exception as e:
-        print(f"[Error] Chat failed: {e}")
-        raise HTTPException(status_code=500, detail=f"An error occurred during chat: {str(e)}")
+        print(f"[Error] {e}")
+        import traceback
+        traceback.print_exc()
+        raise HTTPException(500, str(e))
+
+@app.post("/chat", response_model=ChatResponse)
+async def chat(req: ChatRequest):
+    """Chat with document context and conversation history"""
+    try:
+        # Initialize session if not exists
+        if req.session_id not in chat_sessions:
+            chat_sessions[req.session_id] = []
+            print(f"[Chat] New session: {req.session_id}")
+        
+        # Get models
+        embed_model = await asyncio.to_thread(get_embed_model)
+        opensearch = await asyncio.to_thread(get_opensearch)
+        llm_client = await asyncio.to_thread(get_llm_client)
+        
+        # Get query embedding
+        query_vec = await asyncio.to_thread(embed_model.get_query_embedding, req.message)
+        
+        # Hybrid search with RRF (get more results for reranking)
+        def do_search():
+            return hybrid_search_with_rrf(opensearch, query_vec, req.message, top_k=10, rrf_k=60)
+        
+        results_with_scores = await asyncio.to_thread(do_search)
+        
+        # Extract results and rerank if enabled
+        if results_with_scores:
+            results = [item["_source"] for item in results_with_scores]
+            
+            # Rerank results if enabled
+            if config.USE_RERANKER:
+                reranker = await asyncio.to_thread(get_reranker_model)
+                results = await asyncio.to_thread(rerank_results, reranker, req.message, results, top_k=5)
+            else:
+                results = results[:5]
+            
+            # Build context from reranked results
+            context_parts = []
+            for i, result in enumerate(results, 1):
+                context_parts.append(f"[ส่วนที่ {i}]:\n{result['text']}")
+            context = "\n\n".join(context_parts)
+        else:
+            results = []
+            context = "ไม่พบข้อมูลที่เกี่ยวข้อง"
+        
+        # Build conversation history
+        history = chat_sessions[req.session_id]
+        
+        # Create prompt with context and history
+        system_prompt = """คุณเป็น AI ผู้ช่วยที่ตอบคำถามจากเอกสาร โดยใช้ข้อมูลจากบริบทที่ให้มา
+กรุณา:
+1. ตอบคำถามอย่างชัดเจนและตรงประเด็น
+2. อ้างอิงข้อมูลจากบริบทที่ให้มา
+3. ถ้าไม่มีข้อมูลในบริบท ให้บอกว่าไม่พบข้อมูล
+4. ตอบเป็นภาษาไทยหรือภาษาอังกฤษตามภาษาของคำถาม
+5. คำนึงถึงประวัติการสนทนาก่อนหน้า"""
+
+        messages = [{"role": "system", "content": system_prompt}]
+        
+        # Add conversation history
+        for msg in history[-5:]:  # Last 5 messages
+            messages.append({"role": "user", "content": msg["user"]})
+            messages.append({"role": "assistant", "content": msg["assistant"]})
+        
+        # Add current query with context
+        user_message = f"""บริบทจากเอกสาร:
+{context}
+
+คำถาม: {req.message}"""
+        
+        messages.append({"role": "user", "content": user_message})
+        
+        # Call LLM
+        def call_llm():
+            completion = llm_client.chat.completions.create(
+                model=config.LLM_MODEL_NAME,
+                messages=messages,
+                temperature=0.7,
+                max_tokens=1000
+            )
+            return completion.choices[0].message.content
+        
+        answer = await asyncio.to_thread(call_llm)
+        
+        # Save to history
+        chat_sessions[req.session_id].append({
+            "user": req.message,
+            "assistant": answer,
+            "timestamp": datetime.now().isoformat(),
+            "source_count": len(results)
+        })
+        
+        print(f"[Chat] Session {req.session_id}: {len(chat_sessions[req.session_id])} messages")
+        print(f"[Chat] ✅ Returning answer with {len(results)} sources")
+        
+        return ChatResponse(
+            session_id=req.session_id,
+            answer=answer,
+            source_count=len(results),
+            timestamp=datetime.now().isoformat()
+        )
+        
+    except Exception as e:
+        print(f"[Error] {e}")
+        import traceback
+        traceback.print_exc()
+        raise HTTPException(500, str(e))
+
+@app.get("/chat/{session_id}/history")
+async def get_chat_history(session_id: str):
+    """Get chat history for a session"""
+    if session_id not in chat_sessions:
+        raise HTTPException(404, "Session not found")
+    
+    return {
+        "session_id": session_id,
+        "message_count": len(chat_sessions[session_id]),
+        "messages": chat_sessions[session_id]
+    }
+
+@app.delete("/chat/{session_id}")
+async def delete_chat_session(session_id: str):
+    """Delete a chat session"""
+    if session_id in chat_sessions:
+        del chat_sessions[session_id]
+        return {"success": True, "message": f"Session {session_id} deleted"}
+    raise HTTPException(404, "Session not found")
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8000)

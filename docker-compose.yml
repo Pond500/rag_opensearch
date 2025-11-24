@@ -5,7 +5,7 @@ version: '3.8'
 services:
   qdrant:
     image: qdrant/qdrant:latest
-    container_name: rag_qdrant_db
+    container_name: rag_opensearch_db
     ports:
       - "6333:6333"  # Port สำหรับ gRPC (LlamaIndex ใช้)
       - "6334:6334"  # Port สำหรับ REST API (ใช้ดู Dashboard)
